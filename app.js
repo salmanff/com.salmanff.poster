@@ -38,9 +38,36 @@ function escapeRegex (str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+// fileTokens are short-lived display credentials — they must never be persisted
+// in the db or leak into published bodies. Strip them before any save/publish.
+function stripFileTokenFromUrl (url) {
+  if (!url) return url
+  return url
+    .replace(/([?&])fileToken=[^&"'\s]*/g, '$1')
+    .replace(/[?&]+(["'\s]|$)/g, '$1')
+    .replace(/\?&/g, '?')
+}
+
+function stripFileTokens (html) {
+  if (!html) return html
+  const div = document.createElement('div')
+  div.innerHTML = html
+  div.querySelectorAll('img, video, audio, source').forEach(el => {
+    const src = el.getAttribute('src')
+    if (src && src.includes('fileToken=')) el.setAttribute('src', stripFileTokenFromUrl(src))
+  })
+  return div.innerHTML
+}
+
 function rewriteToPublicUrls (html) {
   if (!html) return html
-  return html.replace(new RegExp(escapeRegex(PRIVATE_IMG_PREFIX), 'g'), PUBLIC_IMG_PREFIX)
+  return stripFileTokens(html).replace(new RegExp(escapeRegex(PRIVATE_IMG_PREFIX), 'g'), PUBLIC_IMG_PREFIX)
+}
+
+// Same rewrite for a single bare URL (e.g. mainimgurl) — no HTML parsing
+function toPublicImageUrl (url) {
+  if (!url) return url
+  return stripFileTokenFromUrl(url).replace(PRIVATE_IMG_PREFIX, PUBLIC_IMG_PREFIX)
 }
 
 function rewriteToPrivateUrls (html) {
@@ -84,6 +111,13 @@ freezr.initPageScripts = async function () {
   )
 
   attachListeners()
+
+  // Private userfiles URLs need a ?fileToken to display. Auto-tokenize any
+  // <img> etc. added to the DOM, and force-refresh periodically so tokens
+  // don't expire (~10 min) during a long editing session.
+  freezr.utils.observeFileTokens()
+  setInterval(() => { freezr.utils.refreshFileTokens({ force: true }) }, 4 * 60 * 1000)
+
   await loadPosts()
   setStatus('Ready')
 }
@@ -121,7 +155,7 @@ async function saveCurrentPost (opts = {}) {
 
   const title  = document.getElementById('post-title').value.trim()
   const tags   = document.getElementById('post-tags').value.trim()
-  const body   = App.editor.getHTML()
+  const body   = stripFileTokens(App.editor.getHTML())
   const labels = tags ? tags.split(/\s+/).filter(Boolean) : []
 
   const prevPicts = post.picts || []
@@ -186,6 +220,9 @@ function openPost (post) {
   document.getElementById('post-title').value = post.title || ''
   document.getElementById('post-tags').value  = (post.labels || []).join(' ')
   App.editor.setHTML(post.body || '')
+  // force: a legacy body saved with an (expired) fileToken would otherwise be
+  // skipped by the observer's already-tokenized check
+  freezr.utils.refreshFileTokens({ force: true })
   App.editor.focus()
 
   renderMeta()
@@ -287,7 +324,7 @@ function openPublishModal () {
   document.getElementById('publish-summary').value =
     post.summaryText || stripTags(currentBody).slice(0, 300)
   document.getElementById('publish-image-url').value =
-    post.mainimgurl || firstImageSrc(currentBody) || ''
+    post.mainimgurl || stripFileTokenFromUrl(firstImageSrc(currentBody)) || ''
 
   const now = new Date()
   const localISO = new Date(now.getTime() - now.getTimezoneOffset() * 60000)
@@ -312,7 +349,8 @@ async function confirmPublish () {
   }
 
   const summary     = document.getElementById('publish-summary').value.trim()
-  const mainimgurl  = document.getElementById('publish-image-url').value.trim()
+  // published meta (og:image etc.) must use the public, token-free URL form
+  const mainimgurl  = toPublicImageUrl(document.getElementById('publish-image-url').value.trim())
   const pubDateVal  = document.getElementById('publish-date').value
   const pubDate     = pubDateVal ? new Date(pubDateVal).getTime() : Date.now()
 
@@ -328,7 +366,7 @@ async function confirmPublish () {
     // 2. Update meta fields
     await freezr.update('posts', post._id, {
       title:        document.getElementById('post-title').value.trim(),
-      body:         App.editor.getHTML(),
+      body:         stripFileTokens(App.editor.getHTML()),
       labels:       (document.getElementById('post-tags').value.trim()).split(/\s+/).filter(Boolean),
       summaryText:  summary,
       mainimgurl:   mainimgurl,
@@ -336,7 +374,7 @@ async function confirmPublish () {
     })
 
     // 3. Share each embedded image file publicly
-    const bodyToPublish = App.editor.getHTML()
+    const bodyToPublish = stripFileTokens(App.editor.getHTML())
     const publishedImageIds = extractImageFileIds(bodyToPublish)
     const existingPublished = post.publishedPicts || []
     const mergedPublished = Array.from(new Set([...existingPublished, ...publishedImageIds]))
@@ -518,7 +556,8 @@ async function insertImage () {
     const result = await freezr.upload(file)
     if (!result || !result._id) throw new Error('Upload failed')
 
-    const url = freezr.utils.userFilePath(result._id)
+    // tokenized so it displays immediately; the token is stripped again on save
+    const url = await freezr.utils.tokenizedFileUrl(result._id)
 
     App.editor.insertImageUrl(url)
     closeModal('image-modal')
