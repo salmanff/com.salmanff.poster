@@ -64,10 +64,13 @@ function rewriteToPublicUrls (html) {
   return stripFileTokens(html).replace(new RegExp(escapeRegex(PRIVATE_IMG_PREFIX), 'g'), PUBLIC_IMG_PREFIX)
 }
 
-// Same rewrite for a single bare URL (e.g. mainimgurl) — no HTML parsing
+// Same rewrite for a single bare URL (e.g. mainimgurl) — no HTML parsing.
+// The result is a FULL address (https://server/...): it goes into og:image and
+// twitter:image, and link previews (Slack, X, ...) ignore a path with no host.
 function toPublicImageUrl (url) {
   if (!url) return url
-  return stripFileTokenFromUrl(url).replace(PRIVATE_IMG_PREFIX, PUBLIC_IMG_PREFIX)
+  const pub = stripFileTokenFromUrl(url).replace(PRIVATE_IMG_PREFIX, PUBLIC_IMG_PREFIX)
+  return (pub.startsWith('/') && !pub.startsWith('//')) ? window.location.origin + pub : pub
 }
 
 function rewriteToPrivateUrls (html) {
