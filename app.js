@@ -165,7 +165,9 @@ async function saveCurrentPost (opts = {}) {
 
   try {
     if (post._id) {
-      await freezr.update('posts', post._id, changes)
+      // updateFields, not update: update REPLACES the whole record and would drop
+      // summaryText, mainimgurl, twitterCard and publishedPicts on every save
+      await freezr.updateFields('posts', post._id, changes)
     } else {
       const result = await freezr.create('posts', changes)
       post._id = result._id
@@ -323,8 +325,25 @@ function openPublishModal () {
 
   document.getElementById('publish-summary').value =
     post.summaryText || stripTags(currentBody).slice(0, 300)
-  document.getElementById('publish-image-url').value =
-    post.mainimgurl || stripFileTokenFromUrl(firstImageSrc(currentBody)) || ''
+  const imgUrl = post.mainimgurl || stripFileTokenFromUrl(firstImageSrc(currentBody)) || ''
+  document.getElementById('publish-image-url').value = imgUrl
+  document.getElementById('publish-twitter-card').value =
+    TWITTER_CARDS.includes(post.twitterCard)
+      ? post.twitterCard
+      : (imgUrl ? 'summary_large_image' : 'summary')
+
+  // Admin / publisher users may choose the public address. A live post keeps the
+  // address it has: publishing it under another one would leave the old copy behind.
+  const isLive = !!(pub && pub.granted)
+  const urlInput = document.getElementById('publish-public-id')
+  document.getElementById('publish-url-group').style.display = canChoosePublicId() ? '' : 'none'
+  urlInput.value = (pub && pub.public_id) ||
+    suggestedPublicId(document.getElementById('post-title').value)
+  urlInput.readOnly = isLive
+  document.getElementById('publish-url-hint').textContent = isLive
+    ? 'This post is live at this address. Unpublish it first to change the address.'
+    : 'The post will be at ' + window.location.origin + '/<address>. Blank uses @' +
+      freezrMeta.userId + '/' + freezrMeta.appName + '.posts/<post id>.'
 
   const now = new Date()
   const localISO = new Date(now.getTime() - now.getTimezoneOffset() * 60000)
@@ -348,32 +367,49 @@ async function confirmPublish () {
     return
   }
 
+  const statusEl = document.getElementById('publish-status-msg')
+  const fail = (msg) => {
+    statusEl.textContent = msg
+    statusEl.className   = 'publish-status-msg error'
+    document.getElementById('btn-confirm-publish').disabled = false
+  }
+
   const summary     = document.getElementById('publish-summary').value.trim()
   // published meta (og:image etc.) must use the public, token-free URL form
   const mainimgurl  = toPublicImageUrl(document.getElementById('publish-image-url').value.trim())
+  const cardChoice  = document.getElementById('publish-twitter-card').value
+  const twitterCard = TWITTER_CARDS.includes(cardChoice) ? cardChoice : 'summary'
   const pubDateVal  = document.getElementById('publish-date').value
   const pubDate     = pubDateVal ? new Date(pubDateVal).getTime() : Date.now()
 
-  const statusEl = document.getElementById('publish-status-msg')
+  // Public address: a live post keeps its own; otherwise an admin / publisher may
+  // choose one; undefined lets the server assign @user/app.posts/<id>.
+  const pub = getPublishEntry(post)
+  const isLive = !!(pub && pub.granted)
+  let publicid = (pub && pub.public_id) || undefined
+  if (!isLive && canChoosePublicId()) {
+    publicid = cleanPublicId(document.getElementById('publish-public-id').value) || undefined
+    if (publicid && /[?#%]/.test(publicid)) {
+      return fail('The public address cannot contain ? # or %.')
+    }
+  }
+
   statusEl.textContent = 'Publishing…'
   statusEl.className   = 'publish-status-msg'
   document.getElementById('btn-confirm-publish').disabled = true
 
   try {
+    // 0. A chosen address must be free BEFORE anything is changed. (The server
+    //    refuses a taken one too, but only after the images are already shared.)
+    if (publicid && !isLive && await publicIdTakenByAnother(publicid, post._id)) {
+      return fail('That public address is already in use. Please choose another.')
+    }
+
     // 1. Save latest content first
+    clearTimeout(App.saveTimer)
     await saveCurrentPost()
 
-    // 2. Update meta fields
-    await freezr.update('posts', post._id, {
-      title:        document.getElementById('post-title').value.trim(),
-      body:         stripFileTokens(App.editor.getHTML()),
-      labels:       (document.getElementById('post-tags').value.trim()).split(/\s+/).filter(Boolean),
-      summaryText:  summary,
-      mainimgurl:   mainimgurl,
-      twitterCard:  mainimgurl ? 'summary_large_image' : 'summary'
-    })
-
-    // 3. Share each embedded image file publicly
+    // 2. Share each embedded image file publicly
     const bodyToPublish = stripFileTokens(App.editor.getHTML())
     const publishedImageIds = extractImageFileIds(bodyToPublish)
     const existingPublished = post.publishedPicts || []
@@ -393,26 +429,31 @@ async function confirmPublish () {
       }
     }
 
-    // 4. Rewrite body URLs to public form and save
-    const publicBody = rewriteToPublicUrls(bodyToPublish)
-    await freezr.update('posts', post._id, {
-      body: publicBody,
+    // 3. Write everything the public copy is made from, in ONE partial update.
+    //    The server copies the stored record when it is shared, so title, summary
+    //    etc. must be on the record at that moment. (updateFields, never update:
+    //    update replaces the whole record and drops every field not passed.)
+    const published = {
+      title:          document.getElementById('post-title').value.trim(),
+      body:           rewriteToPublicUrls(bodyToPublish),
+      labels:         document.getElementById('post-tags').value.trim().split(/\s+/).filter(Boolean),
+      summaryText:    summary,
+      mainimgurl:     mainimgurl,
+      twitterCard:    twitterCard,
+      picts:          publishedImageIds,
       publishedPicts: mergedPublished
-    })
-    post.body = publicBody
-    post.publishedPicts = mergedPublished
-    App.editor.setHTML(publicBody)
+    }
+    await freezr.updateFields('posts', post._id, published)
+    Object.assign(post, published)
+    App.editor.setHTML(published.body)
 
-    // 5. Share post publicly (server copies record with public URLs to public DB)
-    const pub = getPublishEntry(post)
-    const pid = pub && pub.public_id ? pub.public_id : null
-
+    // 4. Share post publicly (server copies the record to the public DB)
     const shareResult = await freezr.perms.shareRecords(post._id, {
       name:     'publish_posts',
       table_id: 'com.salmanff.poster.posts',
       grantees: ['_public'],
       action:   'grant',
-      publicid: pid || undefined,
+      publicid: publicid,
       pubDate:  pubDate
     })
 
@@ -423,14 +464,12 @@ async function confirmPublish () {
       grantee:          '_public',
       permission_name:  'publish_posts',
       granted:          true,
-      public_id:        shareResult.public_id || pid,
+      public_id:        (shareResult && shareResult._publicid) || publicid ||
+                        ('@' + freezrMeta.userId + '/' + freezrMeta.appName + '.posts/' + post._id),
       _date_published:  pubDate
     }
     if (idx > -1) post._accessibles[idx] = entry
     else post._accessibles.push(entry)
-
-    post.summaryText = summary
-    post.mainimgurl  = mainimgurl
 
     statusEl.textContent = 'Published! ✓'
     statusEl.className   = 'publish-status-msg success'
@@ -484,11 +523,11 @@ async function unpublishPost () {
     // Rewrite body URLs back to private form
     if (post.body) {
       const privateBody = rewriteToPrivateUrls(post.body)
-      await freezr.update('posts', post._id, { body: privateBody, publishedPicts: [] })
+      await freezr.updateFields('posts', post._id, { body: privateBody, publishedPicts: [] })
       post.body = privateBody
       App.editor.setHTML(privateBody)
     } else {
-      await freezr.update('posts', post._id, { publishedPicts: [] })
+      await freezr.updateFields('posts', post._id, { publishedPicts: [] })
     }
 
     if (post._accessibles) {
@@ -584,6 +623,36 @@ function switchTab (tab) {
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab))
   document.getElementById('img-tab-upload').style.display = tab === 'upload' ? 'flex' : 'none'
   document.getElementById('img-tab-url').style.display    = tab === 'url'    ? 'flex' : 'none'
+}
+
+// ── Publish helpers ──────────────────────────────────────────
+const TWITTER_CARDS = ['summary', 'summary_large_image']
+
+// The server only accepts an address outside @user/app... from these users
+function canChoosePublicId () {
+  return !!(freezrMeta.adminUser || freezrMeta.publisherUser)
+}
+
+// e.g. "2026-12-27-My-first-post" — today's date plus the first words of the title
+function suggestedPublicId (title) {
+  const d = new Date()
+  const words = (title || '').replace(/[^\p{L}\p{N}\s]/gu, '').trim().split(/\s+/).filter(Boolean).slice(0, 7)
+  return [d.getFullYear(), d.getMonth() + 1, d.getDate(), ...words].join('-')
+}
+
+function cleanPublicId (raw) {
+  return (raw || '').trim().replace(/^\/+|\/+$/g, '').replace(/\s+/g, '-')
+}
+
+async function publicIdTakenByAnother (publicid, postId) {
+  try {
+    const res = await freezr.publicquery({ q: { _id: publicid }, count: 1 })
+    const found = res && res.results && res.results[0]
+    return !!found && !String(found._original_id || '').endsWith(postId)
+  } catch (e) {
+    console.warn('Could not check the public address', e.message)
+    return false // the server still refuses an address that is taken
+  }
 }
 
 // ── Helpers ──────────────────────────────────────────────────

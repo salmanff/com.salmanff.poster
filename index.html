@@ -106,8 +106,26 @@
       </div>
 
       <div class="form-group">
+        <label for="publish-twitter-card">Twitter card <small>(link preview when the post is shared)</small></label>
+        <select id="publish-twitter-card">
+          <option value="summary">Summary — small thumbnail beside the title</option>
+          <option value="summary_large_image">Large image — full-width picture above the title</option>
+        </select>
+      </div>
+
+      <div class="form-group">
         <label for="publish-date">Publish date</label>
         <input type="datetime-local" id="publish-date" />
+      </div>
+
+      <!-- shown to admin / publisher users only -->
+      <div id="publish-url-group" class="form-group" style="display:none">
+        <label for="publish-public-id">Public address <small>(leave blank for the default)</small></label>
+        <div class="url-input-row">
+          <span class="url-input-prefix">/</span>
+          <input type="text" id="publish-public-id" placeholder="my-post-address" autocomplete="off" spellcheck="false" />
+        </div>
+        <small id="publish-url-hint" class="form-hint"></small>
       </div>
 
       <div id="publish-status-msg" class="publish-status-msg"></div>

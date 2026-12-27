@@ -411,6 +411,7 @@ html, body { height: 100%; overflow: hidden; font-family: var(--font); color: va
 .form-group label { font-size: 13px; font-weight: 500; color: var(--text); }
 .form-group label small { font-weight: 400; color: var(--text-muted); }
 .form-group textarea,
+.form-group select,
 .form-group input[type="text"],
 .form-group input[type="datetime-local"] {
   width: 100%;
@@ -425,7 +426,12 @@ html, body { height: 100%; overflow: hidden; font-family: var(--font); color: va
 }
 .form-group textarea { resize: vertical; }
 .form-group textarea:focus,
+.form-group select:focus,
 .form-group input:focus { border-color: var(--accent); }
+.form-group input[readonly] { background: var(--bg); color: var(--text-muted); }
+.form-hint { font-size: 12px; color: var(--text-muted); }
+.url-input-row { display: flex; align-items: center; gap: 6px; }
+.url-input-prefix { font-size: 14px; color: var(--text-muted); }
 
 .publish-status-msg { font-size: 13px; color: var(--text-muted); min-height: 20px; }
 .publish-status-msg.error   { color: var(--danger); }
